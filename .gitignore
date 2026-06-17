@@ -1,0 +1,32 @@
+# Python
+venv/
+models/
+__pycache__/
+*.pyc
+
+docs/
+models/
+
+client_secret.json
+
+# Outputs
+output/
+tmp/
+
+ideas.txt
+
+# VS Code
+.vscode/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Environment variables
+.env
+
+/node_modules/
+
+token.pickle
+
+docs/
