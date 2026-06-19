@@ -10,6 +10,7 @@ load_dotenv()
 
 MAX_IMAGES = 30
 MIN_SIZE_KB = 20
+MIN_ACCEPTABLE_IMAGES = 5
 
 SERP_API_KEY = os.getenv("SERP_API_KEY")
 
@@ -64,7 +65,7 @@ def save_image(url, path):
 
         w, h = img.size
 
-        # only landscape
+        # only landscape (WARNING: may reduce results significantly)
         if w < h:
             return False
 
@@ -119,6 +120,10 @@ def process_video(keywords_path):
                 count += 1
                 print(f"Saved: {filename}")
 
+    # ---- WARNING FOR LOW OUTPUT ----
+    if count < MIN_ACCEPTABLE_IMAGES:
+        print(f"WARNING: very few images saved ({count}) for {os.path.basename(folder)}")
+
     print(f"Finished -> {count} images")
 
 
@@ -126,7 +131,7 @@ def process_video(keywords_path):
 if __name__ == "__main__":
 
     if not SERP_API_KEY:
-        raise EnvironmentError("SERPAPI_KEY not found")
+        raise EnvironmentError("SERP_API_KEY not found")
 
     run_folder = sys.argv[1]
 

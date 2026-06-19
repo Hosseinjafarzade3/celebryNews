@@ -1,7 +1,8 @@
 import os
 import sys
-import whisperx
 import time
+import whisperx
+from concurrent.futures import ProcessPoolExecutor, as_completed, TimeoutError
 
 
 # ---------------- TIME FORMAT ----------------
@@ -13,12 +14,13 @@ def format_time(seconds):
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
 
-# ---------------- PROCESS AUDIO ----------------
-def process_audio(audio_file, model, align_models, device):
+# ---------------- WORKER ----------------
+def process_audio(audio_file, device="cpu"):
     folder = os.path.dirname(audio_file)
     print(f"Processing: {folder}")
 
     try:
+        model = whisperx.load_model("small", device)
         result = model.transcribe(audio_file, batch_size=4)
     except Exception as e:
         print(f"Transcribe failed: {audio_file} -> {e}")
@@ -26,16 +28,21 @@ def process_audio(audio_file, model, align_models, device):
 
     language = result.get("language", "en")
 
-    # lazy-load alignment model per language
-    if language not in align_models:
+    if not result.get("segments"):
+        print(f"WARNING: empty segments -> {audio_file}")
+        return False
+
+    # -------- ALIGN MODEL SAFE LOAD --------
+    try:
         align_model, metadata = whisperx.load_align_model(
             language_code=language,
             device=device
         )
-        align_models[language] = (align_model, metadata)
+    except Exception as e:
+        print(f"Align model load failed ({language}) -> {audio_file} -> {e}")
+        return False
 
-    align_model, metadata = align_models[language]
-
+    # -------- ALIGN --------
     try:
         result_aligned = whisperx.align(
             result["segments"],
@@ -48,6 +55,11 @@ def process_audio(audio_file, model, align_models, device):
         print(f"Align failed: {audio_file} -> {e}")
         return False
 
+    if not result_aligned.get("segments"):
+        print(f"WARNING: aligned segments empty -> {audio_file}")
+        return False
+
+    # -------- SAVE SRT --------
     srt_path = os.path.join(folder, "output.srt")
 
     with open(srt_path, "w", encoding="utf-8") as f:
@@ -63,15 +75,12 @@ def process_audio(audio_file, model, align_models, device):
 
 # ---------------- MAIN ----------------
 if __name__ == "__main__":
-
     run_folder = sys.argv[1]
 
     audio_files = []
     for root, _, files in os.walk(run_folder):
         if "audio.wav" in files:
-            srt_path = os.path.join(root, "output.srt")
-            # جلوگیری از پردازش دوباره
-            if os.path.exists(srt_path):
+            if os.path.exists(os.path.join(root, "output.srt")):
                 continue
             audio_files.append(os.path.join(root, "audio.wav"))
 
@@ -80,22 +89,24 @@ if __name__ == "__main__":
         sys.exit(0)
 
     device = "cpu"
-
-    print("Loading WhisperX model...")
-    model = whisperx.load_model("small", device)
-
-    align_models = {}
-
     print(f"Found {len(audio_files)} audio files")
 
-    for audio_file in audio_files:
-        start_time = time.time()
+    max_workers = 2
+    timeout_sec = 600
 
-        ok = process_audio(audio_file, model, align_models, device)
+    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        futures = {
+            executor.submit(process_audio, audio_file, device): audio_file
+            for audio_file in audio_files
+        }
 
-        # جلوگیری از freeze بی‌نهایت روی یک فایل
-        if time.time() - start_time > 600:
-            print(f"Timeout on: {audio_file}")
-            continue
+        for future in as_completed(futures):
+            audio_file = futures[future]
+            try:
+                future.result(timeout=timeout_sec)
+            except TimeoutError:
+                print(f"TIMEOUT: {audio_file}")
+            except Exception as e:
+                print(f"FAILED: {audio_file} -> {e}")
 
     print("All SRT files generated.")

@@ -37,18 +37,30 @@ You are a professional video editor.
 
 From this SRT, select 3 to 8 moments where GIFs should appear.
 
-Use ONLY these GIF names:
+Return STRICT JSON in this EXACT format:
 
-{gif_list}
+{{
+  "items": [
+    {{
+      "start": 1.0,
+      "end": 3.0,
+      "gif": "example.gif"
+    }}
+  ]
+}}
 
 Rules:
-- return STRICT JSON only
+- return ONLY JSON (no text)
+- MUST use key name "items"
 - each item must contain:
   - start (seconds)
   - end (seconds)
   - gif
 - duration 1.5 to 4 seconds
 - no overlaps
+- use ONLY these GIF names:
+
+{gif_list}
 
 SRT:
 
@@ -77,7 +89,13 @@ SRT:
             if start < 0 or end <= start:
                 continue
 
+            # validate gif exists in allowed list AND actually exists in folder
             if gif not in allowed_set:
+                continue
+
+            gif_path = os.path.join("gifs", gif)
+            if not os.path.exists(gif_path):
+                print(f"WARNING: missing gif file -> {gif}")
                 continue
 
             cleaned.append({
