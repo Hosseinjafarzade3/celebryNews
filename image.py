@@ -5,6 +5,7 @@ import sys
 import requests
 from PIL import Image
 from dotenv import load_dotenv
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 load_dotenv()
 
@@ -13,6 +14,8 @@ MIN_SIZE_KB = 20
 MIN_ACCEPTABLE_IMAGES = 5
 
 SERP_API_KEY = os.getenv("SERP_API_KEY")
+
+session = requests.Session()
 
 
 # ---------------- LOAD KEYWORDS ----------------
@@ -29,21 +32,17 @@ def search_images(query):
         "engine": "google_images",
         "q": query,
         "api_key": SERP_API_KEY,
-        "imgSize": "large",
+        "imgSize": "any",
         "safe": "active"
     }
 
-    r = requests.get(url, params=params, timeout=30)
+    r = session.get(url, params=params, timeout=30)
     r.raise_for_status()
 
     data = r.json()
     images = data.get("images_results", [])
 
-    return [
-        img.get("original")
-        for img in images
-        if img.get("original")
-    ]
+    return [img.get("original") for img in images if img.get("original")]
 
 
 # ---------------- CLEAN FILE NAME ----------------
@@ -52,24 +51,37 @@ def sanitize_filename(name):
     return name.strip("_") or "image"
 
 
-# ---------------- DOWNLOAD IMAGE ----------------
+# ---------------- FAST SAVE IMAGE ----------------
 def save_image(url, path):
     try:
-        r = requests.get(url, timeout=20)
+        r = session.get(url, stream=True, timeout=15)
         r.raise_for_status()
 
-        if len(r.content) < MIN_SIZE_KB * 1024:
+        cl = r.headers.get("Content-Length")
+        if cl and int(cl) < MIN_SIZE_KB * 1024:
             return False
 
-        img = Image.open(io.BytesIO(r.content)).convert("RGB")
+        buffer = io.BytesIO()
+        size = 0
+
+        for chunk in r.iter_content(chunk_size=8192):
+            if not chunk:
+                continue
+            buffer.write(chunk)
+            size += len(chunk)
+
+            if size > 10 * 1024 * 1024:  # safety limit 10MB
+                return False
+
+        buffer.seek(0)
+
+        img = Image.open(buffer).convert("RGB")
 
         w, h = img.size
-
-        # only landscape (WARNING: may reduce results significantly)
         if w < h:
             return False
 
-        img.save(path, "JPEG", quality=92, optimize=True)
+        img.save(path, "JPEG", quality=85, optimize=True)
         return True
 
     except Exception:
@@ -79,7 +91,6 @@ def save_image(url, path):
 # ---------------- PROCESS ONE KEYWORDS FILE ----------------
 def process_video(keywords_path):
     folder = os.path.dirname(keywords_path)
-
     keywords = load_keywords(keywords_path)
 
     img_folder = os.path.join(folder, "images")
@@ -89,6 +100,13 @@ def process_video(keywords_path):
     seen = set()
 
     print(f"\nProcessing: {os.path.basename(folder)}")
+
+    def download_one(url, keyword, index):
+        filename = f"img_{index:02d}_{sanitize_filename(keyword)}.jpg"
+        save_path = os.path.join(img_folder, filename)
+        if save_image(url, save_path):
+            return filename
+        return None
 
     for keyword in keywords:
 
@@ -103,24 +121,27 @@ def process_video(keywords_path):
             print(f"Search failed: {e}")
             continue
 
-        for url in urls:
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            futures = []
 
-            if count >= MAX_IMAGES:
-                break
+            idx = count  # FIX: stable index
 
-            if not url or url in seen:
-                continue
+            for url in urls:
+                if count >= MAX_IMAGES:
+                    break
+                if not url or url in seen:
+                    continue
 
-            seen.add(url)
+                seen.add(url)
+                futures.append(executor.submit(download_one, url, keyword, idx))
+                idx += 1
 
-            filename = f"img_{count:02d}_{sanitize_filename(keyword)}.jpg"
-            save_path = os.path.join(img_folder, filename)
+            for f in as_completed(futures):
+                filename = f.result()
+                if filename:
+                    count += 1
+                    print(f"Saved: {filename}")
 
-            if save_image(url, save_path):
-                count += 1
-                print(f"Saved: {filename}")
-
-    # ---- WARNING FOR LOW OUTPUT ----
     if count < MIN_ACCEPTABLE_IMAGES:
         print(f"WARNING: very few images saved ({count}) for {os.path.basename(folder)}")
 
