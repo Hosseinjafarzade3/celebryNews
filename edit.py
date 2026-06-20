@@ -4,6 +4,7 @@ import math
 import random
 import numpy as np
 from PIL import Image, ImageFilter, ImageEnhance, ImageDraw, ImageFont
+from config import CHANNEL_NAME
 
 from moviepy import (
     VideoClip,
@@ -25,7 +26,7 @@ TRANSITION = 0.5
 
 GIFS_DIR = "gifs"
 GIF_PLAN_FILE = "gif_plan.json"
-CHANNEL_NAME = "CELEBRITY NEWS"
+CHANNEL_NAME = CHANNEL_NAME
 
 
 # ---------------- LOAD FONT ONCE ----------------
