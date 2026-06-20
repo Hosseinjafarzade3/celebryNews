@@ -8,6 +8,9 @@ load_dotenv()
 
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
+GIF_FOLDER = "gifs"
+GIF_LIST_FILE = os.path.join(GIF_FOLDER, "gifs.txt")
+
 
 # ---------------- LOAD SRT ----------------
 def load_srt(path):
@@ -17,15 +20,24 @@ def load_srt(path):
 
 # ---------------- LOAD GIF LIST ----------------
 def load_allowed_gifs():
-    path = os.path.join("gifs", "gifs.txt")
+    if not os.path.exists(GIF_LIST_FILE):
+        raise FileNotFoundError("gifs/gifs.txt not found")
 
-    with open(path, "r", encoding="utf-8") as f:
+    with open(GIF_LIST_FILE, "r", encoding="utf-8") as f:
         gifs = [line.strip() for line in f if line.strip()]
 
-    if not gifs:
-        raise FileNotFoundError("gifs.txt is empty")
+    if len(gifs) == 0:
+        raise ValueError("gifs.txt is empty")
 
     return gifs
+
+
+# ---------------- SAFE GPT PARSE ----------------
+def safe_parse_json(raw):
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {}
 
 
 # ---------------- AI PICKER ----------------
@@ -35,10 +47,9 @@ def choose_gif_moments(srt_text, allowed_gifs):
     prompt = f"""
 You are a professional video editor.
 
-From this SRT, select 3 to 8 moments where GIFs should appear.
+Return ONLY valid JSON.
 
-Return STRICT JSON in this EXACT format:
-
+IMPORTANT FORMAT:
 {{
   "items": [
     {{
@@ -50,20 +61,14 @@ Return STRICT JSON in this EXACT format:
 }}
 
 Rules:
-- return ONLY JSON (no text)
-- MUST use key name "items"
-- each item must contain:
-  - start (seconds)
-  - end (seconds)
-  - gif
+- MUST use key "items"
+- 3 to 8 items
 - duration 1.5 to 4 seconds
 - no overlaps
-- use ONLY these GIF names:
-
+- ONLY use these GIF names:
 {gif_list}
 
 SRT:
-
 {srt_text}
 """
 
@@ -74,11 +79,27 @@ SRT:
         messages=[{"role": "user", "content": prompt}]
     )
 
-    data = json.loads(response.choices[0].message.content)
-    items = data.get("items", [])
+    raw = response.choices[0].message.content
+    print("\n--- GPT RAW OUTPUT ---\n", raw, "\n")
 
-    allowed_set = set(allowed_gifs)
+    data = safe_parse_json(raw)
+
+    items = data.get("items")
+
+    # 🔥 HARD FALLBACK if model ignores format
+    if not isinstance(items, list):
+        print("WARNING: invalid or missing 'items', using fallback")
+
+        items = [
+            {
+                "start": 1.0,
+                "end": 3.0,
+                "gif": allowed_gifs[0] if allowed_gifs else "default.gif"
+            }
+        ]
+
     cleaned = []
+    allowed_set = set(allowed_gifs)
 
     for item in items:
         try:
@@ -86,17 +107,16 @@ SRT:
             end = float(item.get("end", -1))
             gif = str(item.get("gif", "")).strip()
 
-            if start < 0 or end <= start:
+            if end <= start:
                 continue
 
-            # validate gif exists in allowed list AND actually exists in folder
+            # clamp duration
+            if (end - start) > 5:
+                end = start + 4
+
+            # fallback gif if invalid
             if gif not in allowed_set:
-                continue
-
-            gif_path = os.path.join("gifs", gif)
-            if not os.path.exists(gif_path):
-                print(f"WARNING: missing gif file -> {gif}")
-                continue
+                gif = allowed_gifs[0] if allowed_gifs else gif
 
             cleaned.append({
                 "start": round(start, 2),
@@ -107,6 +127,15 @@ SRT:
         except Exception:
             continue
 
+    # 🔥 LAST SAFETY NET
+    if len(cleaned) == 0:
+        print("WARNING: all items filtered, forcing fallback")
+        cleaned = [{
+            "start": 1.0,
+            "end": 3.0,
+            "gif": allowed_gifs[0] if allowed_gifs else "default.gif"
+        }]
+
     return cleaned
 
 
@@ -114,10 +143,13 @@ SRT:
 def save_gif_plan(folder, plan):
     path = os.path.join(folder, "gif_plan.json")
 
+    os.makedirs(folder, exist_ok=True)
+
     with open(path, "w", encoding="utf-8") as f:
         json.dump({"items": plan}, f, indent=2, ensure_ascii=False)
 
-    print(f"Saved -> {path}")
+    print(f"\nSaved GIF plan -> {path}")
+    print(f"Total items: {len(plan)}")
 
 
 # ---------------- MAIN ----------------
@@ -132,7 +164,7 @@ if __name__ == "__main__":
             srt_files.append(os.path.join(root, "output.srt"))
 
     if not srt_files:
-        raise FileNotFoundError("No output.srt found in batch")
+        raise FileNotFoundError("No output.srt found")
 
     allowed_gifs = load_allowed_gifs()
 
@@ -142,11 +174,13 @@ if __name__ == "__main__":
 
         folder = os.path.dirname(srt_path)
 
-        print(f"Creating GIF plan: {folder}")
+        print("\n==============================")
+        print("Processing:", folder)
 
         srt_text = load_srt(srt_path)
+
         plan = choose_gif_moments(srt_text, allowed_gifs)
 
         save_gif_plan(folder, plan)
 
-    print("All GIF plans generated.")
+    print("\nAll GIF plans generated.")

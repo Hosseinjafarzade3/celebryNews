@@ -4,7 +4,6 @@ import math
 import random
 import numpy as np
 from PIL import Image, ImageFilter, ImageEnhance, ImageDraw, ImageFont
-from config import CHANNEL_NAME
 
 from moviepy import (
     VideoClip,
@@ -26,6 +25,7 @@ TRANSITION = 0.5
 
 GIFS_DIR = "gifs"
 GIF_PLAN_FILE = "gif_plan.json"
+CHANNEL_NAME = "CELEBRY NEWS"
 
 
 # ---------------- LOAD FONT ONCE ----------------
@@ -69,8 +69,10 @@ def get_watermark_overlay():
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    draw.text((pad_x + 2, pad_y + 2), text, font=CHANNEL_FONT, fill=(0, 0, 0, 180))
-    draw.text((pad_x, pad_y), text, font=CHANNEL_FONT, fill=(255, 255, 255, 230))
+    draw.text((pad_x + 2, pad_y + 2), text,
+              font=CHANNEL_FONT, fill=(0, 0, 0, 180))
+    draw.text((pad_x, pad_y), text,
+              font=CHANNEL_FONT, fill=(255, 255, 255, 230))
 
     return np.array(img), (TARGET_W - w) // 2, 40
 
@@ -124,34 +126,21 @@ def make_cinematic_frame(frame, target_w, target_h, zoom, pan_x=0.5, pan_y=0.5, 
     y1, y2 = WM_Y, WM_Y + wm_h
     x1, x2 = WM_X, WM_X + wm_w
 
-    if y2 <= arr.shape[0] and x2 <= arr.shape[1]:
-        roi = arr[y1:y2, x1:x2]
-        fg = wm[:, :, :3].astype(np.float32)
-        a = (wm[:, :, 3:4].astype(np.float32) / 255.0) * watermark_alpha
-        arr[y1:y2, x1:x2] = fg * a + roi * (1 - a)
+    roi = arr[y1:y2, x1:x2]
+    fg = wm[:, :, :3].astype(np.float32)
+    a = (wm[:, :, 3:4].astype(np.float32) / 255.0) * watermark_alpha
+
+    arr[y1:y2, x1:x2] = fg * a + roi * (1 - a)
 
     return np.clip(arr, 0, 255).astype(np.uint8)
-
-
-# ---------------- BLACK PLACEHOLDER ----------------
-def make_placeholder_clip(duration):
-    frame = np.zeros((TARGET_H, TARGET_W, 3), dtype=np.uint8)
-
-    def f(_t):
-        return frame
-
-    return VideoClip(f, duration=duration).with_effects(
-        [FadeIn(TRANSITION), FadeOut(TRANSITION)]
-    )
 
 
 # ---------------- KEN BURNS ----------------
 def make_ken_burns_clip(img_path, duration, effect=None):
     try:
         img = Image.open(img_path).convert("RGB")
-    except Exception as e:
-        print(f"WARNING: bad image -> {img_path} -> {e}")
-        return make_placeholder_clip(duration)
+    except Exception:
+        return None
 
     w, h = img.size
     frame = np.array(img)
@@ -192,38 +181,19 @@ def make_ken_burns_clip(img_path, duration, effect=None):
 
 # ---------------- IMAGE LIST ----------------
 def list_images(images_folder):
-    if not os.path.isdir(images_folder):
-        return []
-
     exts = (".jpg", ".jpeg", ".png", ".webp")
-    paths = []
-
-    for f in sorted(os.listdir(images_folder)):
-        if not f.lower().endswith(exts):
-            continue
-
-        path = os.path.join(images_folder, f)
-
-        # quick validation so corrupted files do not shrink timing later
-        try:
-            with Image.open(path) as im:
-                im.verify()
-            paths.append(path)
-        except Exception as e:
-            print(f"WARNING: skipping invalid image -> {path} -> {e}")
-
-    return paths
+    return [
+        os.path.join(images_folder, f)
+        for f in sorted(os.listdir(images_folder))
+        if f.lower().endswith(exts)
+    ]
 
 
-# ---------------- MAIN BUILD ----------------
+# ---------------- MAIN BUILD (IMPORTANT CHANGE) ----------------
 def build_video(folder):
     audio_path = os.path.join(folder, "audio.wav")
     img_folder = os.path.join(folder, "images")
     out = os.path.join(folder, "final_video.mp4")
-
-    if not os.path.exists(audio_path):
-        print("No audio:", folder)
-        return
 
     images = list_images(img_folder)
 
@@ -231,98 +201,45 @@ def build_video(folder):
         print("No images:", folder)
         return
 
-    print(f"Building: {folder}")
-    print(f"Images found: {len(images)}")
+    audio = AudioFileClip(audio_path)
+    audio_dur = audio.duration
 
-    audio = None
-    base = None
-    final = None
+    per = audio_dur / len(images)
 
-    try:
-        audio = AudioFileClip(audio_path)
-        audio_dur = float(audio.duration or 0)
+    clips = []
+    for img in images:
+        c = make_ken_burns_clip(img, per)
+        if c:
+            clips.append(c)
 
-        if audio_dur <= 0:
-            print("No valid audio duration:", folder)
-            return
+    base = concatenate_videoclips(clips, method="compose", padding=-TRANSITION)
 
-        per = audio_dur / len(images)
-        per = max(per, 2.0)  # prevents a single image from being stretched too aggressively
+    final = CompositeVideoClip([base], size=(TARGET_W, TARGET_H))
+    final = final.with_audio(audio)
 
-        clips = []
-        for img in images:
-            c = make_ken_burns_clip(img, per)
-            if c is not None:
-                clips.append(c)
+    final.write_videofile(
+        out,
+        fps=FPS,
+        codec="libx264",
+        audio_codec="aac",
+        bitrate="8000k"
+    )
 
-        if not clips:
-            print("No valid clips:", folder)
-            return
-
-        print(f"Valid clips: {len(clips)}")
-        print(f"Per-image duration: {per:.2f}s")
-        print(f"Audio duration: {audio_dur:.2f}s")
-
-        base = concatenate_videoclips(clips, method="compose", padding=-TRANSITION)
-
-        final = CompositeVideoClip([base], size=(TARGET_W, TARGET_H))
-        final = final.with_audio(audio)
-
-        final.write_videofile(
-            out,
-            fps=FPS,
-            codec="libx264",
-            audio_codec="aac",
-            bitrate="8000k",
-        )
-
-        print("Saved:", out)
-
-    except Exception as e:
-        print(f"ERROR building {folder} -> {e}")
-
-    finally:
-        try:
-            if final is not None:
-                final.close()
-        except Exception:
-            pass
-
-        try:
-            if base is not None:
-                base.close()
-        except Exception:
-            pass
-
-        try:
-            if audio is not None:
-                audio.close()
-        except Exception:
-            pass
+    audio.close()
+    final.close()
+    print("Saved:", out)
 
 
 # ---------------- ENTRY (NOW BATCH-AWARE) ----------------
 if __name__ == "__main__":
     import sys
 
-    if len(sys.argv) < 2:
-        print("Usage: python edit.py <run_folder>")
-        sys.exit(1)
-
-    run_folder = sys.argv[1]
+    run_folder = sys.argv[1]  # 👈 IMPORTANT CHANGE
 
     video_folders = []
     for root, _, files in os.walk(run_folder):
-        if "audio.wav" in files and os.path.isdir(os.path.join(root, "images")):
+        if "audio.wav" in files and os.path.exists(os.path.join(root, "images")):
             video_folders.append(root)
 
-    if not video_folders:
-        print("No video folders found.")
-        sys.exit(0)
-
-    print(f"Found {len(video_folders)} video folders")
-
-    for f in video_folders[:1]:
+    for f in video_folders:
         build_video(f)
-
-    print("Done.")
