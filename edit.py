@@ -4,7 +4,6 @@ import math
 import random
 import numpy as np
 from PIL import Image, ImageFilter, ImageEnhance, ImageDraw, ImageFont
-from config import CHANNEL_NAME
 
 from moviepy import (
     VideoClip,
@@ -26,6 +25,7 @@ TRANSITION = 0.5
 
 GIFS_DIR = "gifs"
 GIF_PLAN_FILE = "gif_plan.json"
+CHANNEL_NAME = "CELEBRITY NEWS"
 
 
 # ---------------- LOAD FONT ONCE ----------------
@@ -69,8 +69,10 @@ def get_watermark_overlay():
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    draw.text((pad_x + 2, pad_y + 2), text, font=CHANNEL_FONT, fill=(0, 0, 0, 180))
-    draw.text((pad_x, pad_y), text, font=CHANNEL_FONT, fill=(255, 255, 255, 230))
+    draw.text((pad_x + 2, pad_y + 2), text,
+              font=CHANNEL_FONT, fill=(0, 0, 0, 180))
+    draw.text((pad_x, pad_y), text,
+              font=CHANNEL_FONT, fill=(255, 255, 255, 230))
 
     return np.array(img), (TARGET_W - w) // 2, 40
 
@@ -124,34 +126,21 @@ def make_cinematic_frame(frame, target_w, target_h, zoom, pan_x=0.5, pan_y=0.5, 
     y1, y2 = WM_Y, WM_Y + wm_h
     x1, x2 = WM_X, WM_X + wm_w
 
-    if y2 <= arr.shape[0] and x2 <= arr.shape[1]:
-        roi = arr[y1:y2, x1:x2]
-        fg = wm[:, :, :3].astype(np.float32)
-        a = (wm[:, :, 3:4].astype(np.float32) / 255.0) * watermark_alpha
-        arr[y1:y2, x1:x2] = fg * a + roi * (1 - a)
+    roi = arr[y1:y2, x1:x2]
+    fg = wm[:, :, :3].astype(np.float32)
+    a = (wm[:, :, 3:4].astype(np.float32) / 255.0) * watermark_alpha
+
+    arr[y1:y2, x1:x2] = fg * a + roi * (1 - a)
 
     return np.clip(arr, 0, 255).astype(np.uint8)
-
-
-# ---------------- BLACK PLACEHOLDER ----------------
-def make_placeholder_clip(duration):
-    frame = np.zeros((TARGET_H, TARGET_W, 3), dtype=np.uint8)
-
-    def f(_t):
-        return frame
-
-    return VideoClip(f, duration=duration).with_effects(
-        [FadeIn(TRANSITION), FadeOut(TRANSITION)]
-    )
 
 
 # ---------------- KEN BURNS ----------------
 def make_ken_burns_clip(img_path, duration, effect=None):
     try:
         img = Image.open(img_path).convert("RGB")
-    except Exception as e:
-        print(f"WARNING: bad image -> {img_path} -> {e}")
-        return make_placeholder_clip(duration)
+    except Exception:
+        return None
 
     w, h = img.size
     frame = np.array(img)
@@ -192,27 +181,112 @@ def make_ken_burns_clip(img_path, duration, effect=None):
 
 # ---------------- IMAGE LIST ----------------
 def list_images(images_folder):
-    if not os.path.isdir(images_folder):
+    exts = (".jpg", ".jpeg", ".png", ".webp")
+    return [
+        os.path.join(images_folder, f)
+        for f in sorted(os.listdir(images_folder))
+        if f.lower().endswith(exts)
+    ]
+
+
+# ---------------- GIF OVERLAY LOADING ----------------
+def load_gif_plan(folder):
+    """Load gif_plan.json if it exists. Returns list of items or empty list."""
+    path = os.path.join(folder, GIF_PLAN_FILE)
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        items = data.get("items", [])
+        if isinstance(items, list):
+            return items
+    except Exception:
+        pass
+    return []
+
+
+def make_gif_overlay(gif_path, start, end, target_w, target_h):
+    """
+    Load a GIF file and return a VideoClip positioned at bottom-center.
+    Handles both animated GIFs and static images.
+    """
+    try:
+        clip = VideoFileClip(gif_path, has_mask=True)
+    except Exception:
+        return None
+
+    # Resize to reasonable overlay size (max 35% of screen width, max 40% of height)
+    max_w = int(target_w * 0.35)
+    max_h = int(target_h * 0.40)
+
+    clip_w, clip_h = clip.size
+    scale = min(max_w / clip_w, max_h / clip_h, 1.0)
+    new_w = int(clip_w * scale)
+    new_h = int(clip_h * scale)
+
+    clip = clip.resized(new_size=(new_w, new_h))
+
+    # Position: bottom-center with padding
+    pos_x = (target_w - new_w) // 2
+    pos_y = target_h - new_h - 60  # 60px from bottom
+
+    clip = clip.with_position((pos_x, pos_y))
+    clip = clip.with_start(start)
+    clip = clip.with_duration(end - start)
+
+    return clip
+
+
+def build_gif_overlays(folder, audio_dur):
+    """
+    Build overlay clips from gif_plan.json, clamped to audio duration.
+    Returns list of VideoClip overlays.
+    """
+    items = load_gif_plan(folder)
+    if not items:
         return []
 
-    exts = (".jpg", ".jpeg", ".png", ".webp")
-    paths = []
+    overlays = []
+    allowed_exts = (".gif", ".mp4", ".mov", ".webm")
 
-    for f in sorted(os.listdir(images_folder)):
-        if not f.lower().endswith(exts):
+    for item in items:
+        try:
+            start = float(item.get("start", 0))
+            end = float(item.get("end", start + 2))
+            gif_name = str(item.get("gif", "")).strip()
+
+            if not gif_name:
+                continue
+
+            # Clamp to audio duration
+            start = max(0, start)
+            end = min(end, audio_dur)
+            if end <= start:
+                continue
+
+            # Resolve GIF path
+            gif_path = os.path.join(GIFS_DIR, gif_name)
+            if not os.path.exists(gif_path):
+                # Try with extensions
+                found = False
+                for ext in allowed_exts:
+                    alt = gif_path + ext if not gif_name.lower().endswith(ext) else gif_path
+                    if os.path.exists(alt):
+                        gif_path = alt
+                        found = True
+                        break
+                if not found:
+                    continue
+
+            overlay = make_gif_overlay(gif_path, start, end, TARGET_W, TARGET_H)
+            if overlay is not None:
+                overlays.append(overlay)
+
+        except Exception:
             continue
 
-        path = os.path.join(images_folder, f)
-
-        # quick validation so corrupted files do not shrink timing later
-        try:
-            with Image.open(path) as im:
-                im.verify()
-            paths.append(path)
-        except Exception as e:
-            print(f"WARNING: skipping invalid image -> {path} -> {e}")
-
-    return paths
+    return overlays
 
 
 # ---------------- MAIN BUILD ----------------
@@ -221,108 +295,60 @@ def build_video(folder):
     img_folder = os.path.join(folder, "images")
     out = os.path.join(folder, "final_video.mp4")
 
-    if not os.path.exists(audio_path):
-        print("No audio:", folder)
-        return
-
     images = list_images(img_folder)
 
     if not images:
         print("No images:", folder)
         return
 
-    print(f"Building: {folder}")
-    print(f"Images found: {len(images)}")
+    audio = AudioFileClip(audio_path)
+    audio_dur = audio.duration
 
-    audio = None
-    base = None
-    final = None
+    per = audio_dur / len(images)
 
-    try:
-        audio = AudioFileClip(audio_path)
-        audio_dur = float(audio.duration or 0)
+    clips = []
+    for img in images:
+        c = make_ken_burns_clip(img, per)
+        if c:
+            clips.append(c)
 
-        if audio_dur <= 0:
-            print("No valid audio duration:", folder)
-            return
+    base = concatenate_videoclips(clips, method="compose", padding=-TRANSITION)
 
-        per = audio_dur / len(images)
-        per = max(per, 2.0)  # prevents a single image from being stretched too aggressively
+    # Build layers: base video first, then GIF overlays, then watermark
+    layers = [base]
 
-        clips = []
-        for img in images:
-            c = make_ken_burns_clip(img, per)
-            if c is not None:
-                clips.append(c)
+    # ---- FIX: Load and overlay GIFs from gif_plan.json ----
+    gif_overlays = build_gif_overlays(folder, audio_dur)
+    if gif_overlays:
+        print(f"Overlaying {len(gif_overlays)} GIF(s) from plan")
+        layers.extend(gif_overlays)
 
-        if not clips:
-            print("No valid clips:", folder)
-            return
+    final = CompositeVideoClip(layers, size=(TARGET_W, TARGET_H))
+    final = final.with_audio(audio)
 
-        print(f"Valid clips: {len(clips)}")
-        print(f"Per-image duration: {per:.2f}s")
-        print(f"Audio duration: {audio_dur:.2f}s")
+    final.write_videofile(
+        out,
+        fps=FPS,
+        codec="libx264",
+        audio_codec="aac",
+        bitrate="8000k"
+    )
 
-        base = concatenate_videoclips(clips, method="compose", padding=-TRANSITION)
-
-        final = CompositeVideoClip([base], size=(TARGET_W, TARGET_H))
-        final = final.with_audio(audio)
-
-        final.write_videofile(
-            out,
-            fps=FPS,
-            codec="libx264",
-            audio_codec="aac",
-            bitrate="8000k",
-        )
-
-        print("Saved:", out)
-
-    except Exception as e:
-        print(f"ERROR building {folder} -> {e}")
-
-    finally:
-        try:
-            if final is not None:
-                final.close()
-        except Exception:
-            pass
-
-        try:
-            if base is not None:
-                base.close()
-        except Exception:
-            pass
-
-        try:
-            if audio is not None:
-                audio.close()
-        except Exception:
-            pass
+    audio.close()
+    final.close()
+    print("Saved:", out)
 
 
-# ---------------- ENTRY (NOW BATCH-AWARE) ----------------
+# ---------------- ENTRY (BATCH-AWARE) ----------------
 if __name__ == "__main__":
     import sys
-
-    if len(sys.argv) < 2:
-        print("Usage: python edit.py <run_folder>")
-        sys.exit(1)
 
     run_folder = sys.argv[1]
 
     video_folders = []
     for root, _, files in os.walk(run_folder):
-        if "audio.wav" in files and os.path.isdir(os.path.join(root, "images")):
+        if "audio.wav" in files and os.path.exists(os.path.join(root, "images")):
             video_folders.append(root)
 
-    if not video_folders:
-        print("No video folders found.")
-        sys.exit(0)
-
-    print(f"Found {len(video_folders)} video folders")
-
-    for f in video_folders[:1]:
+    for f in video_folders:
         build_video(f)
-
-    print("Done.")
